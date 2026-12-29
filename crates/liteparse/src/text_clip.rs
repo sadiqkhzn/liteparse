@@ -167,8 +167,8 @@ fn leader_runs(glyphs: &[(i32, Option<char>, bool)]) -> Vec<bool> {
     marks
 }
 
-/// The rectangles rectangular clips leave visible of the page's top-level image
-/// objects (the ones `Page::image_objects` lists), by object id, in page space.
+/// The rectangles rectangular clips leave visible of the page's image objects (the
+/// ones `Page::image_objects` lists), by object id, in page space.
 /// An image under a clip that is not a rectangle is absent: it counts as unclipped.
 pub(crate) fn image_clips(page: &Page) -> HashMap<usize, RectF> {
     let mut clips = ObjectClips {
@@ -177,9 +177,7 @@ pub(crate) fn image_clips(page: &Page) -> HashMap<usize, RectF> {
         kind: PageObjectKind::Image,
     };
     for index in 0..page.object_count() {
-        if let Some(object) = page.object(index)
-            && object.kind() == PageObjectKind::Image
-        {
+        if let Some(object) = page.object(index) {
             clips.walk(&object, &IDENTITY, None, 0);
         }
     }
@@ -217,7 +215,8 @@ impl ObjectClips {
         inherited: Option<RectF>,
         depth: usize,
     ) {
-        if depth > 64 {
+        let kind = object.kind();
+        if depth > 64 || (kind != self.kind && kind != PageObjectKind::Form) {
             return;
         }
         let Some(paths) = object.clip_paths() else {
@@ -238,7 +237,7 @@ impl ObjectClips {
                 },
             });
         }
-        match object.kind() {
+        match kind {
             kind if kind == self.kind => {
                 self.known_objects.insert(object.id());
                 if let Some(bounds) = bounds {

@@ -114,10 +114,13 @@ mod image_tests {
 }
 
 /// Metadata for an embedded image page object retained by the extraction
-/// filters. `object_index` is its index among all image objects on the page.
+/// filters. `object_index` is its index among all image objects on the page,
+/// those inside form XObjects included.
 #[derive(Debug, Clone)]
 pub struct ImageObjectInfo {
     pub object_index: usize,
+    /// Whether the image is drawn by a form XObject.
+    pub in_form: bool,
     pub bounds: ImageBounds,
     pub pixel_width: u32,
     pub pixel_height: u32,
@@ -608,19 +611,32 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
         bounds
     }
 
-    /// Extract bounding boxes of embedded image objects on this page.
+    /// Extract bounding boxes of the top-level embedded image objects on this page.
     /// Returns coordinates in viewport space (Y-down, top-left origin) in PDF points.
     /// Filters out images smaller than `min_size_pt` and images covering more than
-    /// `max_page_coverage` fraction of the page.
+    /// `max_page_coverage` fraction of the page. [`Self::form_image_bounds`] has
+    /// the images inside form XObjects.
     pub fn image_bounds(&self, min_size_pt: f32, max_page_coverage: f32) -> Vec<ImageBounds> {
         self.image_objects(min_size_pt, max_page_coverage, false)
             .images
             .into_iter()
+            .filter(|image| !image.in_form)
             .map(|image| image.bounds)
             .collect()
     }
 
-    /// Extract metadata for embedded image objects on this page.
+    /// Every image on the page in drawing order, those inside form XObjects included.
+    fn placed_images(&self) -> Vec<PlacedImage> {
+        let mut images = Vec::new();
+        for i in 0..unsafe { ffi!(FPDFPage_CountObjects(self.handle)) } {
+            let obj = unsafe { ffi!(FPDFPage_GetObject(self.handle, i)) };
+            collect_images(obj, &FS_IDENTITY, 0, &mut images);
+        }
+        images
+    }
+
+    /// Extract metadata for embedded image objects on this page, those inside form
+    /// XObjects included.
     pub fn image_objects(
         &self,
         min_size_pt: f32,
@@ -655,41 +671,21 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
             right: page_width,
             bottom: 0.0,
         });
-        let obj_count = unsafe { ffi!(FPDFPage_CountObjects(self.handle)) };
         let mut results = Vec::new();
         let mut error_count = 0;
-        let mut image_index = 0usize;
 
-        for i in 0..obj_count {
-            let obj = unsafe { ffi!(FPDFPage_GetObject(self.handle, i)) };
-            if obj.is_null() {
-                continue;
-            }
-
-            let obj_type = unsafe { ffi!(FPDFPageObj_GetType(obj)) };
-            if obj_type != pdfium_sys::FPDF_PAGEOBJ_IMAGE as i32 {
-                continue;
-            }
-            let object_index = image_index;
-            image_index += 1;
-
-            let mut left: f32 = 0.0;
-            let mut bottom: f32 = 0.0;
-            let mut right: f32 = 0.0;
-            let mut top: f32 = 0.0;
-            let ok = unsafe {
-                ffi!(FPDFPageObj_GetBounds(
-                    obj,
-                    &mut left,
-                    &mut bottom,
-                    &mut right,
-                    &mut top
-                ))
-            };
-            if ok == 0 {
+        for (object_index, image) in self.placed_images().into_iter().enumerate() {
+            let obj = image.obj;
+            let Some(RectF {
+                mut left,
+                mut top,
+                mut right,
+                mut bottom,
+            }) = image.bounds()
+            else {
                 error_count += 1;
                 continue;
-            }
+            };
             if let Some(clip) = clips.get(&(obj as usize)) {
                 left = left.max(clip.left);
                 right = right.min(clip.right);
@@ -744,20 +740,9 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
                     error_count += 1;
                 }
 
-                let mut matrix = pdfium_sys::FS_MATRIX {
-                    a: 1.0,
-                    b: 0.0,
-                    c: 0.0,
-                    d: 1.0,
-                    e: 0.0,
-                    f: 0.0,
-                };
-                let matrix_ok = unsafe { ffi!(FPDFPageObj_GetMatrix(obj, &mut matrix)) };
-                let rotation = if matrix_ok != 0 {
+                let rotation = image.matrix().map_or(0.0, |matrix| {
                     matrix.b.atan2(matrix.a).to_degrees().rem_euclid(360.0)
-                } else {
-                    0.0
-                };
+                });
                 (pixel_width, pixel_height, rotation)
             } else {
                 (0, 0, 0.0)
@@ -778,6 +763,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
 
             results.push(ImageObjectInfo {
                 object_index,
+                in_form: image.in_form(),
                 bounds: ImageBounds {
                     x: viewport.left,
                     y: viewport.top,
@@ -809,20 +795,10 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
             right: self.width(),
             bottom: 0.0,
         });
-        let mut page_rects = Vec::new();
-        let obj_count = unsafe { ffi!(FPDFPage_CountObjects(self.handle)) };
-        for i in 0..obj_count {
-            let obj = unsafe { ffi!(FPDFPage_GetObject(self.handle, i)) };
-            if obj.is_null()
-                || unsafe { ffi!(FPDFPageObj_GetType(obj)) } != pdfium_sys::FPDF_PAGEOBJ_FORM as i32
-            {
-                continue;
-            }
-            collect_form_images(obj, &FS_IDENTITY, 0, &mut page_rects);
-        }
-
-        page_rects
-            .into_iter()
+        self.placed_images()
+            .iter()
+            .filter(|image| image.in_form())
+            .filter_map(PlacedImage::bounds)
             .filter_map(|r| {
                 let clamped = RectF {
                     left: r.left.max(view_box.left),
@@ -882,37 +858,22 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
     /// Get the rendered bitmap of a specific embedded image object by index.
     /// The index corresponds to the order from iterating page objects (image objects only).
     pub fn render_image_object(&self, image_obj_index: usize) -> Result<Bitmap<'lib>, PdfiumError> {
-        let obj_count = unsafe { ffi!(FPDFPage_CountObjects(self.handle)) };
-        let mut image_idx = 0usize;
-
-        for i in 0..obj_count {
-            let obj = unsafe { ffi!(FPDFPage_GetObject(self.handle, i)) };
-            if obj.is_null() {
-                continue;
-            }
-            let obj_type = unsafe { ffi!(FPDFPageObj_GetType(obj)) };
-            if obj_type != pdfium_sys::FPDF_PAGEOBJ_IMAGE as i32 {
-                continue;
-            }
-
-            if image_idx == image_obj_index {
-                let bmp_handle = unsafe {
-                    ffi!(FPDFImageObj_GetRenderedBitmap(
-                        self.doc_handle,
-                        self.handle,
-                        obj
-                    ))
-                };
-                if bmp_handle.is_null() {
-                    return Err(PdfiumError::OperationFailed);
-                }
-                // Wrap in our Bitmap (which will call Destroy on drop)
-                return Ok(unsafe { Bitmap::from_handle(bmp_handle) });
-            }
-            image_idx += 1;
+        let images = self.placed_images();
+        let image = images
+            .get(image_obj_index)
+            .ok_or(PdfiumError::OperationFailed)?;
+        let bmp_handle = image.with_page_matrix(|| unsafe {
+            ffi!(FPDFImageObj_GetRenderedBitmap(
+                self.doc_handle,
+                self.handle,
+                image.obj
+            ))
+        })?;
+        if bmp_handle.is_null() {
+            return Err(PdfiumError::OperationFailed);
         }
-
-        Err(PdfiumError::OperationFailed)
+        // Wrap in our Bitmap (which will call Destroy on drop)
+        Ok(unsafe { Bitmap::from_handle(bmp_handle) })
     }
 
     /// Enumerate vector path objects on this page. Segment points are
@@ -1850,59 +1811,99 @@ fn compose_matrix(
     }
 }
 
-/// Page-space boxes of images in a form and its nested forms.
-fn collect_form_images(
-    form: pdfium_sys::FPDF_PAGEOBJECT,
+/// An image object together with the form XObjects it is nested in.
+struct PlacedImage {
+    obj: pdfium_sys::FPDF_PAGEOBJECT,
+    /// The accumulated form matrix, from the image's content space to page space.
+    parent: pdfium_sys::FS_MATRIX,
+    /// The number of forms around the image, 0 at the top level.
+    depth: u32,
+}
+
+impl PlacedImage {
+    fn in_form(&self) -> bool {
+        self.depth > 0
+    }
+
+    /// The matrix PDFium has for the image, without the forms around it.
+    fn own_matrix(&self) -> Option<pdfium_sys::FS_MATRIX> {
+        let mut matrix = FS_IDENTITY;
+        let ok = unsafe { ffi!(FPDFPageObj_GetMatrix(self.obj, &mut matrix)) };
+        (ok != 0).then_some(matrix)
+    }
+
+    /// Maps the unit square to the image's place on the page.
+    fn matrix(&self) -> Option<pdfium_sys::FS_MATRIX> {
+        self.own_matrix().map(|m| compose_matrix(&self.parent, &m))
+    }
+
+    /// The image's box in page space.
+    fn bounds(&self) -> Option<RectF> {
+        let m = self.matrix()?;
+        let mut rect = RectF {
+            left: f32::INFINITY,
+            right: f32::NEG_INFINITY,
+            bottom: f32::INFINITY,
+            top: f32::NEG_INFINITY,
+        };
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let px = m.a * x + m.c * y + m.e;
+            let py = m.b * x + m.d * y + m.f;
+            rect.left = rect.left.min(px);
+            rect.right = rect.right.max(px);
+            rect.bottom = rect.bottom.min(py);
+            rect.top = rect.top.max(py);
+        }
+        (rect.left.is_finite() && rect.top.is_finite()).then_some(rect)
+    }
+
+    /// Run `render` while the image carries its page matrix. PDFium sizes and
+    /// orients a rendered image by its own matrix alone, so one that its form
+    /// scales or flips would come out at the wrong size or not at all.
+    fn with_page_matrix<T>(&self, render: impl FnOnce() -> T) -> Result<T, PdfiumError> {
+        if !self.in_form() {
+            return Ok(render());
+        }
+        let set_matrix = ffi_fn!(FPDFPageObj_SetMatrix).ok_or(PdfiumError::OperationFailed)?;
+        let own = self.own_matrix().ok_or(PdfiumError::OperationFailed)?;
+        let on_page = compose_matrix(&self.parent, &own);
+        if unsafe { set_matrix(self.obj, &on_page) } == 0 {
+            return Err(PdfiumError::OperationFailed);
+        }
+        let result = render();
+        unsafe { set_matrix(self.obj, &own) };
+        Ok(result)
+    }
+}
+
+/// Collect `obj` if it is an image, or the images in it if it is a form XObject.
+fn collect_images(
+    obj: pdfium_sys::FPDF_PAGEOBJECT,
     parent: &pdfium_sys::FS_MATRIX,
     depth: u32,
-    out: &mut Vec<RectF>,
+    out: &mut Vec<PlacedImage>,
 ) {
-    const MAX_DEPTH: u32 = 8;
-    if depth >= MAX_DEPTH {
+    const MAX_FORM_DEPTH: u32 = 8;
+    if obj.is_null() {
         return;
     }
-    let mut fm = FS_IDENTITY;
-    unsafe { ffi!(FPDFPageObj_GetMatrix(form, &mut fm)) };
-    let form_to_page = compose_matrix(parent, &fm);
-
-    let n = unsafe { ffi!(FPDFFormObj_CountObjects(form)) };
-    for i in 0..n {
-        let child = unsafe { ffi!(FPDFFormObj_GetObject(form, i as std::os::raw::c_ulong)) };
-        if child.is_null() {
-            continue;
-        }
-        match unsafe { ffi!(FPDFPageObj_GetType(child)) } as u32 {
-            pdfium_sys::FPDF_PAGEOBJ_FORM => {
-                collect_form_images(child, &form_to_page, depth + 1, out);
+    match unsafe { ffi!(FPDFPageObj_GetType(obj)) } as u32 {
+        pdfium_sys::FPDF_PAGEOBJ_IMAGE => out.push(PlacedImage {
+            obj,
+            parent: *parent,
+            depth,
+        }),
+        pdfium_sys::FPDF_PAGEOBJ_FORM if depth < MAX_FORM_DEPTH => {
+            let mut fm = FS_IDENTITY;
+            unsafe { ffi!(FPDFPageObj_GetMatrix(obj, &mut fm)) };
+            let form_to_page = compose_matrix(parent, &fm);
+            let n = unsafe { ffi!(FPDFFormObj_CountObjects(obj)) };
+            for i in 0..n {
+                let child = unsafe { ffi!(FPDFFormObj_GetObject(obj, i as std::os::raw::c_ulong)) };
+                collect_images(child, &form_to_page, depth + 1, out);
             }
-            pdfium_sys::FPDF_PAGEOBJ_IMAGE => {
-                // The image matrix maps the unit square into the form.
-                let mut im = FS_IDENTITY;
-                if unsafe { ffi!(FPDFPageObj_GetMatrix(child, &mut im)) } == 0 {
-                    continue;
-                }
-                let m = compose_matrix(&form_to_page, &im);
-                let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
-                let mut rect = RectF {
-                    left: f32::INFINITY,
-                    right: f32::NEG_INFINITY,
-                    bottom: f32::INFINITY,
-                    top: f32::NEG_INFINITY,
-                };
-                for (x, y) in corners {
-                    let px = m.a * x + m.c * y + m.e;
-                    let py = m.b * x + m.d * y + m.f;
-                    rect.left = rect.left.min(px);
-                    rect.right = rect.right.max(px);
-                    rect.bottom = rect.bottom.min(py);
-                    rect.top = rect.top.max(py);
-                }
-                if rect.left.is_finite() && rect.top.is_finite() {
-                    out.push(rect);
-                }
-            }
-            _ => {}
         }
+        _ => {}
     }
 }
 
@@ -2357,6 +2358,31 @@ mod tests {
         assert!(close(nested[1], (110.0, 75.0, 20.0, 20.0)), "{nested:?}");
 
         assert_eq!(page.form_image_bounds(30.0).len(), 1);
+    }
+
+    #[test]
+    fn images_in_forms_are_listed_and_rendered_at_their_size_on_the_page() {
+        let bytes = form_images_pdf();
+        let library = Library::init();
+        let document = library.load_document_from_bytes(&bytes, None).unwrap();
+        let page = document.page(0).unwrap();
+        let boxes = || -> Vec<(bool, i32, i32)> {
+            page.image_objects(0.0, f32::INFINITY, false)
+                .images
+                .iter()
+                .map(|i| (i.in_form, i.bounds.width as i32, i.bounds.height as i32))
+                .collect()
+        };
+
+        let before = boxes();
+        assert_eq!(before.iter().filter(|(in_form, ..)| *in_form).count(), 2);
+        for (index, &(_, width, height)) in before.iter().enumerate() {
+            let bitmap = page.render_image_object(index).unwrap();
+            assert_eq!((bitmap.width(), bitmap.height()), (width, height));
+        }
+        // Rendering leaves every image where it was.
+        assert_eq!(boxes(), before);
+        assert!(page.render_image_object(before.len()).is_err());
     }
 
     #[test]

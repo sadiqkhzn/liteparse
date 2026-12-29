@@ -1,11 +1,19 @@
-//! Scans drawn inside a form XObject still count as full-page images.
+//! Images drawn inside a form XObject are extracted, and scans there still count as
+//! full-page images.
+use liteparse::config::OcrBackend;
 use liteparse::stages::{self, ComplexityReason, PageComplexityStats};
-use liteparse::types::PdfInput;
+use liteparse::types::{ExtractedImage, PdfInput};
+use liteparse::{LiteParse, LiteParseConfig, OutputFormat};
 use pdfium::Library;
 
 /// 600x800 page with image `/Im1` and form `/Fx1` (drawing `/Im1`).
 fn pdf(content: &str, form_matrix: &str) -> Vec<u8> {
-    let form_content = "/Im1 Do";
+    pdf_with_form(content, form_matrix, "0 0 1 1", "/Im1 Do")
+}
+
+/// 600x800 page with image `/Im1`, black at the top left and bottom right, and
+/// form `/Fx1`.
+fn pdf_with_form(content: &str, form_matrix: &str, bbox: &str, form_content: &str) -> Vec<u8> {
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
@@ -17,7 +25,7 @@ fn pdf(content: &str, form_matrix: &str) -> Vec<u8> {
         ),
         stream(
             &format!(
-                "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Matrix [{form_matrix}] /Resources << /XObject << /Im1 5 0 R >> >>"
+                "/Type /XObject /Subtype /Form /BBox [{bbox}] /Matrix [{form_matrix}] /Resources << /XObject << /Im1 5 0 R >> >>"
             ),
             form_content,
         ),
@@ -99,4 +107,86 @@ fn scan_inside_form_does_not_replace_an_invisible_text_layer() {
         "{:?}",
         stats.reasons
     );
+}
+
+async fn images(bytes: Vec<u8>) -> Vec<ExtractedImage> {
+    let result = LiteParse::new(LiteParseConfig {
+        ocr_backend: Some(OcrBackend::Tesseract),
+        ocr_enabled: false,
+        output_format: OutputFormat::Markdown,
+        extract_images: true,
+        quiet: true,
+        ..LiteParseConfig::default()
+    })
+    .parse_input(PdfInput::Bytes(bytes))
+    .await
+    .unwrap();
+    // The Markdown shows every one of them.
+    assert_eq!(result.text.matches("![](").count(), result.images.len());
+    result.images
+}
+
+fn bbox(image: &ExtractedImage) -> (f32, f32, f32, f32) {
+    let b = &image.bbox;
+    (b.x, b.y, b.width, b.height)
+}
+
+/// The image's size and the brightness of its top left and top right corner.
+fn pixels(image: &ExtractedImage) -> ((u32, u32), u8, u8) {
+    let gray = image::load_from_memory(&image.bytes).unwrap().to_luma8();
+    let corner = |x| gray.get_pixel(x, 0).0[0];
+    (gray.dimensions(), corner(0), corner(gray.width() - 1))
+}
+
+#[tokio::test]
+async fn image_inside_form_is_extracted_like_one_on_the_page() {
+    let top = "q 200 0 0 100 50 600 cm /Im1 Do Q";
+    let found = images(pdf(
+        &format!("q /Fx1 Do Q {top} {STAMP}"),
+        "200 0 0 100 50 50",
+    ))
+    .await;
+
+    assert_eq!(found.len(), 2);
+    assert_eq!(bbox(&found[0]), (50.0, 650.0, 200.0, 100.0));
+    assert_eq!(bbox(&found[1]), (50.0, 100.0, 200.0, 100.0));
+    assert_eq!(pixels(&found[0]), pixels(&found[1]));
+    assert_eq!(pixels(&found[0]), ((200, 100), 0, 255));
+}
+
+#[tokio::test]
+async fn image_flipped_twice_inside_form_is_upright() {
+    // A form with a top-left origin, drawing the image flipped back.
+    let found = images(pdf_with_form(
+        &format!("q /Fx1 Do Q {STAMP}"),
+        "1 0 0 -1 0 800",
+        "0 0 600 800",
+        "q 200 0 0 -100 50 400 cm /Im1 Do Q",
+    ))
+    .await;
+
+    assert_eq!(found.len(), 1);
+    assert_eq!(bbox(&found[0]), (50.0, 300.0, 200.0, 100.0));
+    assert_eq!(pixels(&found[0]), ((200, 100), 0, 255));
+}
+
+#[tokio::test]
+async fn image_inside_form_is_reported_by_its_visible_part() {
+    // The form shows the left half of its image, the page the lower half of the form.
+    let found = images(pdf_with_form(
+        &format!("q 0 0 600 100 re W n /Fx1 Do Q {STAMP}"),
+        "200 0 0 100 50 50",
+        "0 0 0.5 1",
+        "/Im1 Do",
+    ))
+    .await;
+
+    assert_eq!(found.len(), 1);
+    assert_eq!(bbox(&found[0]), (50.0, 700.0, 100.0, 50.0));
+}
+
+#[tokio::test]
+async fn page_background_inside_form_is_left_out() {
+    let found = images(pdf(&format!("q /Fx1 Do Q {STAMP}"), "600 0 0 800 0 0")).await;
+    assert!(found.is_empty(), "{found:?}");
 }
